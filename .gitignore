@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Module 2 datasets and exported outputs
+data/raw/
+data/local/
+heat_cleaned_timeseries.csv
+heat_zone_summary.csv
+heat_module2_result.json
