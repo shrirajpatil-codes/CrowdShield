@@ -5,6 +5,8 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from dashboard_inputs import render_dashboard_inputs
+from dashboard_integration import build_dashboard_data
 
 COLORS = {"Green": "#15803d", "Amber": "#b45309", "Red": "#b91c1c", "Unknown": "#64748b"}
 RANK = {"Unknown": 0, "Green": 1, "Amber": 2, "Red": 3}
@@ -87,23 +89,38 @@ def clean_risk(value):
     return value if value in RANK else "Unknown"
 
 
-def prepare_zones(records):
+
+def prepare_zones(records, preserve_combined=False):
     df = pd.DataFrame(records).reindex(columns=ZONE_COLUMNS)
+
     for col in ["people_count", "area_sqm", "temperature", "humidity"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+
     area = df["area_sqm"].where(df["area_sqm"] > 0, np.nan)
     df["density"] = (df["people_count"] / area).round(2)
     df["crowd_risk"] = df["density"].apply(classify_density)
     df["heat_risk"] = df["heat_risk"].apply(clean_risk)
 
-    def combined(row):
-        if row["combined_risk"] in ("Green", "Amber", "Red"):
-            return row["combined_risk"]  # the Risk Engine result takes priority
-        parts = [row["crowd_risk"], row["heat_risk"]]
-        worst = max(parts, key=RANK.get)
-        return "Unknown" if "Unknown" in parts and worst != "Red" else worst
+    if preserve_combined:
+        # Module 3 is the single source of combined risk.
+        # Preserve Unknown as well as Green, Amber and Red.
+        df["combined_risk"] = df["combined_risk"].apply(clean_risk)
+    else:
+        def combined(row):
+            if row["combined_risk"] in ("Green", "Amber", "Red"):
+                return row["combined_risk"]
 
-    df["combined_risk"] = df.apply(combined, axis=1)
+            parts = [row["crowd_risk"], row["heat_risk"]]
+            worst = max(parts, key=RANK.get)
+
+            return (
+                "Unknown"
+                if "Unknown" in parts and worst != "Red"
+                else worst
+            )
+
+        df["combined_risk"] = df.apply(combined, axis=1)
+
     return df
 
 
@@ -173,21 +190,107 @@ table.cs th {background:#eaf0f6}
 
 
 # ---------------- PAGE ----------------
+
 def main():
-    st.set_page_config(page_title="CrowdShield", page_icon="🛡️", layout="wide")
+    st.set_page_config(
+        page_title="CrowdShield",
+        page_icon="🛡️",
+        layout="wide",
+    )
+
     html(CSS)
-    data = get_dashboard_data()
-    is_demo = data.get("mode") != "live"
-    zones = prepare_zones(data.get("zones", []))
+
+    with st.sidebar:
+        st.header("Dashboard Mode")
+
+        dashboard_mode = st.radio(
+            "Choose dashboard mode",
+            [
+                "Demonstration Data",
+                "Integrated Assessment",
+            ],
+            key="crowdshield_dashboard_mode",
+        )
+
+    if dashboard_mode == "Demonstration Data":
+        data = get_dashboard_data()
+
+    else:
+        inputs = render_dashboard_inputs()
+
+        if inputs is None:
+            st.info(
+                "Complete both crowd and heat-data processing "
+                "to generate an integrated assessment."
+            )
+            return
+
+        try:
+            data = build_dashboard_data(
+                crowd_result=inputs["crowd_result"],
+                heat_result=inputs["heat_result"],
+                snapshot=inputs["snapshot"],
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error(f"Could not build the integrated assessment: {exc}")
+            return
+
+    is_demo = data.get("mode") == "demo"
+    is_integrated = data.get("mode") == "integrated"
+
+    zones = prepare_zones(
+        data.get("zones", []),
+        preserve_combined=is_integrated,
+    )
+
+    history = prepare_series(data.get("history", []))
+    predictions = prepare_series(data.get("predictions") or [])
+
+    st.session_state.setdefault("acked", set())
+
     history = prepare_series(data.get("history", []))
     predictions = prepare_series(data.get("predictions") or [])
     st.session_state.setdefault("acked", set())
 
-    label = "DEMO MODE · DEMONSTRATION DATA" if is_demo else "INTEGRATED DATA"
+    label = (
+    "DEMO MODE · DEMONSTRATION DATA"
+    if is_demo
+    else "INTEGRATED ASSESSMENT"
+)
     html('<div class="top"><div><b>🛡️ CrowdShield</b><br>Mass Gathering Safety Monitoring</div>'
          f'<div>● Dashboard running &nbsp; <span class="demo">{label}</span></div></div>')
     st.caption(f"{escape(str(data.get('updated_at', 'Time not provided')))}. "
                + ("No cameras, sensors or emergency services are connected." if is_demo else ""))
+    if is_integrated:
+        metadata = data.get("heat_metadata", {})
+        quality = metadata.get("data_quality", {})
+
+        st.caption(
+            f"Heat source: {metadata.get('source', 'Not specified')} | "
+            f"Data type: {metadata.get('data_type', 'Not specified')} | "
+            f"Location: {metadata.get('location', 'Not specified')}"
+        )
+
+        if quality.get("warnings"):
+            with st.expander(
+                f"Heat-data warnings ({len(quality['warnings'])})"
+            ):
+                for warning in quality["warnings"]:
+                    st.warning(warning)
+
+        if quality.get("errors"):
+            with st.expander(
+                f"Heat-data errors ({len(quality['errors'])})"
+            ):
+                for error in quality["errors"]:
+                    st.error(error)
+
+        risk_summary = data.get("risk_summary", {})
+
+        if risk_summary.get("issues"):
+            with st.expander("Risk assessment data-quality issues"):
+                for issue in risk_summary["issues"]:
+                    st.warning(str(issue))
     if zones.empty:
         st.warning("No zone data available.")
         return
